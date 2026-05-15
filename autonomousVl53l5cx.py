@@ -1,126 +1,116 @@
-"""
-================================================================================
-PROJECT: Autonomous High-Speed Swerving Vehicle
-CORE LOGIC: Phased S-Curve Obstacle Avoidance
---------------------------------------------------------------------------------
-CODE MAP:
-[Lines 18 - 30]  I.   Setup & Configuration (GPIO Mapping & Logic Thresholds)
-[Lines 32 - 50]  II.  Hardware Initialization (Lidar Sensor & Pin Claiming)
-[Lines 52 - 76]  III. Motor Actuation Functions (Direct Hardware Control)
-[Lines 78 - 98]  IV.  Recovery & Escape Logic (Emergency Pivot Maneuvers)
-[Lines 100 - 173] V.   Main Control Loop (S-Curve State Machine & Perception)
-[Lines 175 - 182] VI.  Teardown & Safety Cleanup
-================================================================================
-"""
-
-import os
 import time
 import numpy as np
 import lgpio
 import signal
+import matplotlib.pyplot as plt
 from vl53l5cx_ctypes import VL53L5CX
 
-# Force X11 backend for OpenCV compatibility on Pi 5
-os.environ["QT_QPA_PLATFORM"] = "xcb"
+# ---------------- CONFIGURATION ----------------
+LPN_PIN = 23
+IN1, IN2, IN3, IN4 = 17, 27, 22, 24
+ENA, ENB = 18, 19
 
-# ==============================================================================
-# I. SETUP & CONFIGURATION
-# ==============================================================================
-LPN_PIN = 23               # Lidar Low-Power/Reset pin
-IN1, IN2 = 17, 27          # Left Side Motor Direction
-IN3, IN4 = 22, 24          # Right Side Motor Direction
-ENA, ENB = 18, 19          # Motor Speed PWM Pins
+# --- THRESHOLDS (mm) ---
+THRESHOLD_NEAR = 150   # Bottom rows (Ground objects)
+THRESHOLD_FAR  = 300   # Top rows (Walls/Far objects)
+MAX_DIST       = 2000
 
-# Navigation Logic Thresholds (measured in mm)
-THRESHOLD_CRITICAL = 120   # Immediate panic stop/reverse distance
-THRESHOLD_SWERVE   = 400   # Distance to trigger the S-Curve maneuver
-THRESHOLD_GROUND   = 130   # Ground clutter/floor noise filter
-MAX_DIST           = 1000  # Cap sensor readings to ignore distant objects
+# --- SPEEDS ---
+DRIVE_SPEED = 80
+TURN_SPEED  = 80
+LOOP_HZ     = 20
 
-# Speed Duty Cycles (0 - 100)
-BASE_SPEED  = 100          # Maximum cruising velocity
-SWERVE_LOW  = 50           # Inner wheel speed during a swerving arc
-BACK_SPEED  = 70           # Power for reversing maneuvers
+# --- SWERVE PHASE DURATIONS (seconds) ---
+# Adjust these to tune the "S" shape
+P1_DURATION = 0.50  # Phase 1: Pivot turn away
+P2_DURATION = 1.00  # Phase 2: Drive diagonal
+P3_DURATION = 0.70  # Phase 3: Pivot turn back
+P4_DURATION = 1.20  # Phase 4: Re-align forward
 
-# ==============================================================================
-# II. HARDWARE INITIALIZATION
-# ==============================================================================
+# ---------------- INITIALIZATION ----------------
 running = True
-h = lgpio.gpiochip_open(0) # Open GPIO chip 0 (standard for Pi 5)
+h = lgpio.gpiochip_open(0)
 
 def signal_handler(sig, frame):
-    """Safely breaks the loop and stops motors on Ctrl+C."""
     global running
     running = False
+    print("\n[!] Shutting down safely...")
 
 signal.signal(signal.SIGINT, signal_handler)
 
-# Claim GPIO pins for output
 for pin in [IN1, IN2, IN3, IN4, ENA, ENB, LPN_PIN]:
     lgpio.gpio_claim_output(h, pin)
 
-# Wake up and boot the VL53L5CX Lidar
 lgpio.gpio_write(h, LPN_PIN, 1)
 time.sleep(0.1)
+
+# --- MATPLOTLIB SETUP ---
+plt.ion() # Interactive mode on
+fig, ax = plt.subplots(figsize=(6, 5))
+heatmap = ax.imshow(np.zeros((8, 8)), cmap='RdYlGn', vmin=0, vmax=800, interpolation='gaussian')
+plt.colorbar(heatmap, label="Distance (mm)")
+plt.title("VL53L5CX 8x8 Live Heatmap")
+ax.axis('off')
+
 vl53 = VL53L5CX()
-vl53.set_resolution(64)          # Configure for 8x8 multizone matrix
-vl53.set_ranging_frequency_hz(15) # Set sampling rate to 15 frames/sec
+vl53.set_resolution(64)              
+vl53.set_ranging_frequency_hz(15)    
 vl53.start_ranging()
 
-# ==============================================================================
-# III. MOTOR ACTUATION FUNCTIONS
-# ==============================================================================
+# ---------------- MOTOR FUNCTIONS ----------------
 def set_motors(l_speed, r_speed, d1, d2, d3, d4):
-    """Base function to translate logic into physical motor movement."""
-    l_speed = max(0, min(100, int(l_speed)))
-    r_speed = max(0, min(100, int(r_speed)))
-    
-    lgpio.tx_pwm(h, ENA, 1000, l_speed) # Frequency 1000Hz
-    lgpio.tx_pwm(h, ENB, 1000, r_speed)
+    lgpio.tx_pwm(h, ENA, 1000, int(l_speed))
+    lgpio.tx_pwm(h, ENB, 1000, int(r_speed))
     lgpio.gpio_write(h, IN1, d1)
     lgpio.gpio_write(h, IN2, d2)
     lgpio.gpio_write(h, IN3, d3)
     lgpio.gpio_write(h, IN4, d4)
 
-def drive_forward(): 
-    set_motors(BASE_SPEED, BASE_SPEED, 1, 0, 1, 0)
+def forward():  set_motors(DRIVE_SPEED, DRIVE_SPEED, 1, 0, 1, 0)
+def backward(): set_motors(DRIVE_SPEED, DRIVE_SPEED, 0, 1, 0, 1)
+def left():     set_motors(TURN_SPEED, TURN_SPEED, 0, 1, 1, 0)
+def right():    set_motors(TURN_SPEED, TURN_SPEED, 1, 0, 0, 1)
+def stop():     set_motors(0, 0, 0, 0, 0, 0)
 
-def drive_back():    
-    set_motors(BACK_SPEED, BACK_SPEED, 0, 1, 0, 1)
-
-def stop_car():      
-    set_motors(0, 0, 0, 0, 0, 0)
-
-# ==============================================================================
-# IV. RECOVERY & ESCAPE LOGIC
-# ==============================================================================
-def pivot_recovery(left_clr, right_clr):
-    """Used when the car is trapped or an object is too close to swerve."""
-    stop_car()
-    time.sleep(0.2)
-    drive_back() # Back up to gain clearance
-    time.sleep(0.5)
+# ---------------- UI DASHBOARD ----------------
+def display_ui(matrix, mode, status, swerve_info=""):
+    print("\033[H", end="")
+    print("==============================================")
+    print("      S-CURVE SWERVE NAVIGATION SYSTEM        ")
+    print("==============================================")
     
-    # Decide turn direction based on side-zone clearance
-    if left_clr > right_clr:
-        set_motors(80, 80, 0, 1, 1, 0) # Pivot Left
+    for row in matrix:
+        line = "  "
+        for val in row:
+            if val < THRESHOLD_NEAR: color = "\033[91m"
+            elif val < THRESHOLD_FAR: color = "\033[93m"
+            else: color = "\033[92m"
+            line += f"{color}{int(val):4}\033[0m "
+        print(line)
+    
+    print("==============================================")
+    print(f" MODE:   {mode:<20}")
+    print(f" STATUS: {status:<35}")
+    if swerve_info:
+        print(f" SWERVE: {swerve_info:<35}")
     else:
-        set_motors(80, 80, 1, 0, 0, 1) # Pivot Right
-    
-    time.sleep(0.5)
-    stop_car()
+        print(f" {' '*43}")
+    print("==============================================")
+    print(" (Press Ctrl+C to stop and shutdown) ")
 
-# ==============================================================================
-# V. MAIN CONTROL LOOP
-# ==============================================================================
-current_action = "INITIALIZING"
-last_forward_time = time.time()
+# ---------------- MAIN CONTROL LOOP ----------------
+state_expiry = 0
+avoidance_start_time = 0
+current_mode = "IDLE"
+status_msg = "Initializing..."
+last_matrix = np.zeros((8, 8))
 
-# S-Curve State Variables
-maneuver_phase = 0    # 0: Cruise, 1: Swerve Away, 2: Return to Heading
-maneuver_end_time = 0
-bypass_dir = ""       
-phase_duration = 1.7  # Duration of each half of the "S" maneuver
+# Swerve State Variables
+swerve_state = 0 # 0: Cruise, 1: Turn Away, 2: Diagonal, 3: Turn Back, 4: Re-align
+swerve_dir = "" # "LEFT" or "RIGHT"
+swerve_timer = 0
+
+print("\033[2J\033[H", end="")
 
 try:
     while running:
@@ -128,85 +118,109 @@ try:
         
         if vl53.data_ready():
             data = vl53.get_data()
-            # Reshape 1D sensor data into 8x8 matrix for spatial analysis
             z = np.array(data.distance_mm).reshape((8, 8))
             z[z <= 0] = MAX_DIST
             z = np.rot90(z, k=1) 
+            last_matrix = z.copy()
 
-            # Zone Analysis: Extract specific matrix regions
-            min_center = np.min(z[0:5, 2:6])    # Obstacles directly in front
-            left_side_avg = np.mean(z[:, 0:3])  # Average clearance on left
-            right_side_avg = np.mean(z[:, 5:8]) # Average clearance on right
-            ground_near = np.min(z[6:8, 2:6])   # Low obstacles/ground noise
+            # Perception zones
+            min_far_dist  = np.min(z[0:3, 0:8])  
+            min_near_dist = np.min(z[5:8, 0:8])  
+            left_side_avg  = np.mean(z[:, 0:3])
+            right_side_avg = np.mean(z[:, 5:8])
 
-            # 1. EMERGENCY STOP (Priority #1)
-            if ground_near < THRESHOLD_GROUND or min_center < THRESHOLD_CRITICAL:
-                current_action = "EMERGENCY RECOVERY"
-                maneuver_phase = 0
-                pivot_recovery(left_side_avg, right_side_avg)
-                last_forward_time = now
+            # 1. OBSTACLE TRIGGERS
+            is_ground_blocked = min_near_dist < THRESHOLD_NEAR
+            is_path_blocked   = min_far_dist < THRESHOLD_FAR
+
+            # 2. EMERGENCY ESCAPE (If swerve fails or object is too close)
+            if (is_ground_blocked or min_far_dist < 100) and swerve_state == 0:
+                if avoidance_start_time == 0: avoidance_start_time = now
+                if (now - avoidance_start_time) > 2.0:
+                    status_msg = "TRAP DETECTED! ESCAPING..."
+                    backward()
+                    time.sleep(0.3)
+                    stop()
+                    time.sleep(0.1)
+                    if left_side_avg > right_side_avg: left()
+                    else: right()
+                    state_expiry = now + 2.5
+                    current_mode = "ESCAPING"
+                    avoidance_start_time = 0
+                    continue
+
+            # 3. SWERVE STATE MACHINE
+            if swerve_state == 0:
+                # CRUISING MODE
+                if is_path_blocked or is_ground_blocked:
+                    # Forced Left-Handed Swerve (P1 Left, P3 Right)
+                    swerve_dir = "LEFT"
+                    swerve_state = 1
+                    swerve_timer = now
+                    current_mode = "SWERVING"
+                    status_msg = "S-CURVE INITIATED (LEFT)"
+                else:
+                    forward()
+                    current_mode = "CRUISING"
+                    status_msg = "PATH CLEAR - MOVING FORWARD"
+                    avoidance_start_time = 0
+
+            elif swerve_state == 1:
+                # PHASE 1: Pivot Turn Away
+                if (now - swerve_timer) < P1_DURATION:
+                    if swerve_dir == "LEFT": left()
+                    else: right()
+                else:
+                    swerve_state = 2
+                    swerve_timer = now
+
+            elif swerve_state == 2:
+                # PHASE 2: Drive Diagonal
+                if (now - swerve_timer) < P2_DURATION:
+                    forward()
+                else:
+                    swerve_state = 3
+                    swerve_timer = now
+
+            elif swerve_state == 3:
+                # PHASE 3: Pivot Turn Back
+                if (now - swerve_timer) < P3_DURATION:
+                    if swerve_dir == "LEFT": right() # Turn opposite
+                    else: left()
+                else:
+                    swerve_state = 4
+                    swerve_timer = now
+
+            elif swerve_state == 4:
+                # PHASE 4: Re-align Forward
+                if (now - swerve_timer) < P4_DURATION:
+                    forward()
+                else:
+                    # Swerve Complete!
+                    swerve_state = 0
+                    stop()
+                    time.sleep(0.05)
+            
+            # 4. Handle Escape Timer (from ESCAPING mode)
+            if now < state_expiry:
                 continue
 
-            # 2. S-CURVE EXECUTION (Priority #2)
-            if maneuver_phase == 1:
-                # Phase 1: Arcing away toward the clear side
-                if now < maneuver_end_time:
-                    if bypass_dir == "LEFT": set_motors(SWERVE_LOW, BASE_SPEED, 1, 0, 1, 0)
-                    else: set_motors(BASE_SPEED, SWERVE_LOW, 1, 0, 1, 0)
-                    continue
-                else:
-                    # Timer expired, transition to Phase 2 (the return arc)
-                    maneuver_phase = 2
-                    maneuver_end_time = now + phase_duration
-                    current_action = f"PHASE 2: RETURN {bypass_dir}"
+            # 5. Display Dashboard
+            s_info = f"Phase {swerve_state}: {swerve_dir}" if swerve_state > 0 else ""
+            # 6. Update Display
+            display_ui(last_matrix, current_mode, status_msg, s_info)
+            
+            # 7. Update Matplotlib Plot
+            heatmap.set_data(last_matrix)
+            plt.draw()
+            plt.pause(0.001) # Small pause to allow GUI to refresh
 
-            if maneuver_phase == 2:
-                # Phase 2: Arcing back to original forward heading
-                if now < maneuver_end_time:
-                    if bypass_dir == "LEFT": set_motors(BASE_SPEED, SWERVE_LOW, 1, 0, 1, 0)
-                    else: set_motors(SWERVE_LOW, BASE_SPEED, 1, 0, 1, 0)
-                    continue
-                else:
-                    # Maneuver successfully completed
-                    maneuver_phase = 0
-                    current_action = "BYPASS COMPLETE"
-
-            # 3. DETECTION & INITIATION (Priority #3)
-            if min_center < THRESHOLD_SWERVE and maneuver_phase == 0:
-                # Determine bypass direction based on side clearance
-                bypass_dir = "LEFT" if left_side_avg > right_side_avg else "RIGHT"
-                current_action = f"PHASE 1: SWERVE {bypass_dir}"
-                maneuver_phase = 1
-                maneuver_end_time = now + phase_duration
-                last_forward_time = now
-
-            # 4. NORMAL NAVIGATION (Priority #4)
-            elif maneuver_phase == 0:
-                current_action = "CRUISING"
-                drive_forward()
-                last_forward_time = now
-
-            # 5. STUCK DETECTION
-            if (now - last_forward_time) > 4.0:
-                current_action = "TRAP ESCAPE"
-                maneuver_phase = 0
-                pivot_recovery(left_side_avg, right_side_avg)
-                last_forward_time = now
-
-            # Console Telemetry
-            print("\033[H", end="") # Refresh terminal without scrolling
-            print(f"--- ACTIVE MODE: {current_action} ---")
-            print(f"Center Path: {int(min_center):4}mm | Phase: {maneuver_phase}")
-
-        time.sleep(0.01)
+        time.sleep(1 / LOOP_HZ)
 
 except Exception as e:
-    print(f"\nCRITICAL ERROR: {e}")
+    print(f"An error occurred: {e}")
+
 finally:
-    # ==========================================================================
-    # VI. TEARDOWN & SAFETY CLEANUP
-    # ==========================================================================
-    stop_car()
+    stop()
     vl53.stop_ranging()
     lgpio.gpiochip_close(h)
-    print("\n[!] System Shutdown Cleanly.")
